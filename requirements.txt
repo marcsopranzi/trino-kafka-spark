@@ -1,0 +1,7 @@
+confluent-kafka==2.5.0
+faker==33.0.0
+pyarrow==17.0.0
+pandas==2.2.3
+six==1.16.0
+
+

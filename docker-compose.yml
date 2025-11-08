@@ -1,0 +1,136 @@
+services:
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio12345
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: minio-init
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minio minio12345 &&
+      mc mb -p local/lakehouse || true &&
+      tail -f /dev/null
+      "
+
+  nessie-db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: nessie
+      POSTGRES_PASSWORD: nessie
+      POSTGRES_DB: nessie
+    volumes:
+      - nessie_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nessie -d nessie"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  nessie:
+    image: ghcr.io/projectnessie/nessie:latest
+    depends_on:
+      nessie-db: { condition: service_healthy }
+    ports:
+      - "19120:19120"
+    environment:
+      QUARKUS_HTTP_PORT: "19120"
+      # Use JDBC (Postgres) version store instead of IN_MEMORY
+      nessie.version.store.type: JDBC
+      quarkus.datasource.jdbc.url: jdbc:postgresql://nessie-db:5432/nessie
+      quarkus.datasource.username: nessie
+      quarkus.datasource.password: nessie
+
+  trino:
+    image: trinodb/trino:latest
+    container_name: trino
+    depends_on:
+      minio: { condition: service_healthy }
+      nessie: { condition: service_started }   # don't block on health; TPCH keeps Trino up
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx2G"
+
+  kafka:
+    image: apache/kafka:4.1.1-rc2
+    container_name: kafka
+    environment:
+      # --- KRaft single-node ---
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      CLUSTER_ID: "q1w2e3r4t5y6u7i8a9b0c1"   # any 22-ish chars; keep it stable
+
+      # --- Listeners / advertised ---
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:29093,PLAINTEXT_HOST://:9094"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9094"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+
+      # --- Misc ---
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "9094:9094"      # host access for tools running on your laptop
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:4.1.1-rc2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash","-lc"]
+    command: >
+      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092
+      --create --if-not-exists --topic people.v1 --partitions 1 --replication-factor 1"
+    restart: "no"
+
+
+  spark:
+    image: apache/spark:3.5.1
+    container_name: spark
+    user: "root"
+    environment:
+      # optional: S3 creds (some libs read these)
+      AWS_ACCESS_KEY_ID: "minio"
+      AWS_SECRET_ACCESS_KEY: "minio12345"
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace:cached
+    command: [ "bash", "-lc", "sleep infinity" ]
+    depends_on:
+      kafka:   { condition: service_started }
+      minio:   { condition: service_started }
+      nessie:  { condition: service_started }
+
+volumes:
+  kafka_data:
+  minio_data:
+  nessie_db:
